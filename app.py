@@ -36,6 +36,9 @@ Bots de ratio de top traders (tres bots con la MISMA entrada y salidas distintas
   "ratio_tp"   → sin TP/SL de precio: sale SOLO cuando el ratio recupera el % que se movió.
   "ratio_nv"   → TP/SL propios: unos para las NORMALES y otros para las INVERTIDAS (sin intercambio).
   "ratio_dir"  → TP/SL propios por (NORMAL|INVERTIDA) × (LONG|SHORT de la posición abierta).
+                 + FILTRO FINAL (tras el filtro de zonas, ver FINAL_FILTER_*): A = ratio_previo 1.0–1.8 y 4h ≥ -5 → se deja
+                 como salió; B = ratio 0.7–10 y 4h entre -25 y 20 → se INVIERTE (dirección contraria, TP↔SL).
+                 Si cumple A y B, manda A.
   "ratio_p50"  → igual que "ratio" + CIERRE PARCIAL: cierra el 50 % al +3 % a favor; el resto sigue con su TP/SL.
   "ratio_be"   → igual que "ratio_p50" + tras el parcial el SL del resto pasa a la entrada +0,2 % (cubre fees).
                  Los dos con su TP/SL, % del parcial, tamaño y desfase del SL editables en caliente.
@@ -645,6 +648,51 @@ def zone_plan(side: str, ratio_entry: float, tp_pct: float, sl_pct: float, cfg: 
     return {"zona": zona, "direction": side, "tp_pct": tp_pct, "sl_pct": sl_pct, "inverted": False}
 
 
+# ── Filtro FINAL de ratio_dir (se aplica DESPUÉS del filtro de zonas, sobre su resultado) ─────────────
+# A) senal_ratio_previo en [A_PREV_MIN, A_PREV_MAX] y senal_pct_4h ≥ A_H4_MIN  → se deja tal como salió.
+# B) senal_ratio en [B_RATIO_MIN, B_RATIO_MAX] y senal_pct_4h en [B_H4_MIN, B_H4_MAX] → se INVIERTE lo que
+#    salió del filtro de zonas: dirección contraria y TP↔SL intercambiados.
+# Si cumple A y B manda A (se deja como está). Si no cumple ninguno, se deja como está.
+# Sin dato de 4 h (falló la petición de velas) no se toca nada. Límites inclusivos. Un solo bot: ratio_dir.
+FINAL_FILTER_ENABLED = os.getenv("RATIO_DIR_FINAL_FILTER", "true").lower() in ("1", "true", "yes")
+FINAL_A_PREV_MIN = float(os.getenv("FINAL_A_PREV_MIN", "1.0"))
+FINAL_A_PREV_MAX = float(os.getenv("FINAL_A_PREV_MAX", "1.8"))
+FINAL_A_H4_MIN   = float(os.getenv("FINAL_A_H4_MIN", "-5"))
+FINAL_B_RATIO_MIN = float(os.getenv("FINAL_B_RATIO_MIN", "0.7"))
+FINAL_B_RATIO_MAX = float(os.getenv("FINAL_B_RATIO_MAX", "10"))
+FINAL_B_H4_MIN   = float(os.getenv("FINAL_B_H4_MIN", "-25"))
+FINAL_B_H4_MAX   = float(os.getenv("FINAL_B_H4_MAX", "20"))
+FINAL_KEEP, FINAL_FLIP, FINAL_NONE, FINAL_NODATA = "A_MANTENER", "B_INVERTIR", "NINGUNO", "SIN_DATO"
+
+
+def final_filter_decision(ratio_prev: float, ratio_entry: float, pct_4h: Optional[float]) -> str:
+    """A_MANTENER | B_INVERTIR | NINGUNO | SIN_DATO (sin 4 h). A tiene prioridad sobre B."""
+    if pct_4h is None:
+        return FINAL_NODATA
+    in_a = FINAL_A_PREV_MIN <= ratio_prev <= FINAL_A_PREV_MAX and pct_4h >= FINAL_A_H4_MIN
+    if in_a:
+        return FINAL_KEEP
+    in_b = FINAL_B_RATIO_MIN <= ratio_entry <= FINAL_B_RATIO_MAX and FINAL_B_H4_MIN <= pct_4h <= FINAL_B_H4_MAX
+    return FINAL_FLIP if in_b else FINAL_NONE
+
+
+def flip_plan(plan: dict) -> dict:
+    """Invierte un plan ya resuelto: dirección contraria, el TP pasa a ser el SL y el SL el TP."""
+    out = dict(plan)
+    out["direction"] = opposite_side(plan["direction"])
+    out["tp_pct"], out["sl_pct"] = plan["sl_pct"], plan["tp_pct"]
+    out["inverted"] = not plan["inverted"]
+    return out
+
+
+def apply_final_filter(plan: dict, ratio_prev: float, ratio_entry: float, pct_4h: Optional[float]) -> dict:
+    """Plan tras el filtro final (marca la decisión en plan["filtro_final"])."""
+    dec = final_filter_decision(ratio_prev, ratio_entry, pct_4h)
+    out = flip_plan(plan) if dec == FINAL_FLIP else dict(plan)
+    out["filtro_final"] = dec
+    return out
+
+
 def load_zone_cfg(raw, invert_default: Optional[float] = None) -> dict:
     """Filtro de zonas de un bot desde los ajustes guardados (valores inválidos → por defecto)."""
     raw = raw if isinstance(raw, dict) else {}
@@ -1236,6 +1284,7 @@ class Position:
     direccion_senal: str = ""   # dirección de la señal antes de invertir ("" = la misma que direction)
     tp_pct_aplicado: float = 0.0  # % de TP y SL efectivamente usados (en las invertidas, intercambiados)
     sl_pct_aplicado: float = 0.0
+    filtro_final:  str = ""     # ratio_dir: decisión del filtro final: A_MANTENER | B_INVERTIR | NINGUNO | SIN_DATO ("" = no aplica)
     revenge:       bool = False # trade de venganza (sale solo por TP/SL en USD; si pierde no encadena otro)
     rev_parent:    int = 0      # trade_id de la operación perdedora que la disparó
     rev_tp_usd:    float = 0.0  # objetivo de la venganza en USD (neto) y su stop en USD
@@ -3028,6 +3077,10 @@ class KlineBot:
     def _pos_exit_pcts(self, p: Position, name: str) -> Tuple[float, float]:
         """% de TP y SL vigentes para una abierta de un bot de ratio: los del bot, intercambiados
         si se abrió invertida por el filtro de zonas (el TP nuevo pasa a ser su SL y viceversa)."""
+        if p.filtro_final == FINAL_FLIP:
+            # Invertida por el filtro final: los % son los del plan ANTES de invertir, con TP↔SL intercambiados.
+            tp0, sl0 = self._exit_pcts(name, not p.inverted, opposite_side(p.direction))
+            return sl0, tp0
         return self._exit_pcts(name, p.inverted, p.direction)
 
     def _ratio_tp_by_ratio(self, p: Position) -> bool:
@@ -4548,10 +4601,49 @@ class KlineBot:
         age_s = time.time() - last[0] / 1000
         price = self._live_price(sym)
         for name in RATIO_ENGINES:
-            self._ratio_open(self.engines[name], sym, side, prev, last, chg, pct24, age_s, price)
+            if name == ENGINE_RATIO_DIR:
+                self._ratio_open_final(self.engines[name], sym, side, prev, last, chg, pct24, age_s, price)
+            else:
+                self._ratio_open(self.engines[name], sym, side, prev, last, chg, pct24, age_s, price)
+
+    def _ratio_open_final(self, eng: Engine, sym: str, side: str, prev: Tuple[int, float], last: Tuple[int, float],
+                          chg: float, pct24: float, age_s: float, price: Optional[float]) -> None:
+        """ratio_dir: antes de abrir se piden las velas 1m de futuros (en segundo plano, sin frenar el bucle)
+        para conocer la variación de 4 h de la señal y aplicar el filtro final; el resto del flujo no cambia."""
+        loop = self.loop
+        if not FINAL_FILTER_ENABLED or not ENTRY_SIGNAL_STATS or loop is None or not self.running or not price:
+            return self._ratio_open(eng, sym, side, prev, last, chg, pct24, age_s, price)
+        t0 = time.time()
+
+        def start() -> None:
+            self._bg_tasks.add(t := loop.create_task(
+                self._final_filter_task(eng, sym, side, prev, last, chg, pct24, age_s, price, t0)))
+            t.add_done_callback(self._bg_tasks.discard)
+        if self._on_loop():
+            start()
+        else:
+            loop.call_soon_threadsafe(start)
+
+    async def _final_filter_task(self, eng: Engine, sym: str, side: str, prev: Tuple[int, float],
+                                 last: Tuple[int, float], chg: float, pct24: float, age_s: float,
+                                 price: float, t0: float) -> None:
+        stats: dict = {}
+        try:
+            rows, src = await asyncio.to_thread(self._fetch_signal_klines, sym)
+            stats = entry_signal_stats(rows, self._scaled_signal_price(rows, price, src), t0 * 1000,
+                                       self.ind_cfg["rsi_period"])
+            stats["senal_fuente"] = src
+        except Exception as exc:
+            self.log(f"[filtro final] {sym}: sin velas para el 4 h ({exc}); se abre sin filtro final")
+        try:
+            self._ratio_open(eng, sym, side, prev, last, chg, pct24, age_s, self._live_price(sym) or price,
+                             final_stats=stats)
+        except Exception as exc:
+            self.log(f"[filtro final] {sym}: error al abrir: {exc!r}")
 
     def _ratio_open(self, eng: Engine, sym: str, side: str, prev: Tuple[int, float], last: Tuple[int, float],
-                    chg: float, pct24: float, age_s: float, price: Optional[float]) -> None:
+                    chg: float, pct24: float, age_s: float, price: Optional[float],
+                    final_stats: Optional[dict] = None) -> None:
         eng.signal_count += 1
 
         sig_side = side                                      # la señal se anota con su dirección original
@@ -4566,6 +4658,8 @@ class KlineBot:
         plan = self._plan_for(eng.name, side, last[1])
         if plan is None:
             return skip(f"no_operar: zona ALTA (ratio {last[1]:g} > {self.zone_cfg[eng.name]['limite_normal']:g})")
+        if final_stats is not None:                          # ratio_dir: filtro final sobre lo que salió de las zonas
+            plan = apply_final_filter(plan, prev[1], last[1], final_stats.get("senal_pct_4h"))
         signal_side, side = side, plan["direction"]          # dirección que se abre de verdad
         if eng.blocked.get(side):
             return skip(f"bloqueada: {side} desactivados")
@@ -4592,11 +4686,13 @@ class KlineBot:
             self.log(f"[{eng.label}] señal {side} {sym} saltada: {why}")
             return skip(f"saltada: {why}")
         px, src = self._fill_price(sym, price)
-        self._ratio_open_at(eng, sym, signal_side, prev, last, chg, pct24, qty, price, px, src, skip, plan)
+        self._ratio_open_at(eng, sym, signal_side, prev, last, chg, pct24, qty, price, px, src, skip, plan,
+                            entry_stats=final_stats)
 
     def _ratio_open_at(self, eng: Engine, sym: str, signal_side: str, prev: Tuple[int, float],
                        last: Tuple[int, float], chg: float, pct24: float, qty: float, signal_px: float,
-                       price: float, src: str, skip, plan: Optional[dict] = None) -> None:
+                       price: float, src: str, skip, plan: Optional[dict] = None,
+                       entry_stats: Optional[dict] = None) -> None:
         """Abre la posición del bot de ratio con la entrada en papel `price` (precio en vivo).
         `plan` (zone_plan) dice la dirección real y los % de TP/SL; sin plan, la de la señal."""
         if plan is None:
@@ -4619,11 +4715,18 @@ class KlineBot:
             ratio_target=target, signal_price=signal_px, entry_src=src,
             zona_ratio=plan["zona"], direccion_senal=signal_side,
             tp_pct_aplicado=plan["tp_pct"], sl_pct_aplicado=plan["sl_pct"],
+            filtro_final=plan.get("filtro_final", ""),
         )
         with self.lock:
             eng.positions[pos.trade_id] = pos
             eng.opened_count += 1
-        self._capture_entry_signal(pos, pct24)
+        if entry_stats and entry_stats.get("senal_fuente"):  # ya se pidieron las velas para el filtro final
+            pos.senal_pct_24h = round(float(pct24), 4)
+            for k in ("senal_pct_5m", "senal_pct_1h", "senal_pct_4h", "senal_rsi"):
+                setattr(pos, k, entry_stats.get(k))
+            pos.senal_fuente = entry_stats["senal_fuente"]
+        else:
+            self._capture_entry_signal(pos, pct24)
         self._refresh_pos_syms()                            # suscribe el precio en vivo del par
         self.store.mark_dirty(True)
         zona = f" [{pos.zona_ratio}{f': {side}' if pos.inverted else ''}]" if pos.zona_ratio else ""
@@ -4632,6 +4735,8 @@ class KlineBot:
                     if self._ratio_tp_by_ratio(pos) else "")
         by_ind = " · TP RSI/VWAP" if self.ind_cfg["enabled"].get(eng.name) else ""
         inv = f" (INVERTIDA: señal {signal_side}, ratio {last[1]:g})" if pos.inverted else ""
+        if pos.filtro_final:
+            inv += f" [filtro final {pos.filtro_final}, 4h {pos.senal_pct_4h if pos.senal_pct_4h is not None else '—'}]"
         self.log(f"[{eng.label}] ABRE {side} {sym}{inv}{'' if pos.sent else ' [SIMULADA: envíos al executor pausados]'} | "
                  f"ratio {prev[1]:g}→{last[1]:g} ({chg:+.1f}%) | 24 h {pct24:+.1f}% | px={price:g}"
                  f"{f' ({src})' if src else ''} qty={qty:g} ({eff:.2f} USDT) | "
@@ -5890,10 +5995,10 @@ class KlineBot:
     _POS_FIELDS = ("trade_id", "symbol", "direction", "entry_price", "notional", "tp_price", "sl_price",
                    "signal_pct", "candle_age_s", "inverted", "sent", "mfe_pct", "mae_pct", "mfe_usd",
                    "mae_usd", "ratio_trigger", "ratio_entry", "ratio_change_pct", "ratio_target", "revenge",
-                   "zona_ratio", "direccion_senal", "rev_parent", "rev_tp_usd", "rev_sl_usd", "funding_rate", "funding_ts")
+                   "zona_ratio", "direccion_senal", "filtro_final", "rev_parent", "rev_tp_usd", "rev_sl_usd", "funding_rate", "funding_ts")
     _CLOSED_FIELDS = ("symbol", "direction", "entry_price", "close_price", "move_pct", "pnl", "fees",
                       "mfe_pct", "mae_pct", "duration_s", "reason", "sent", "revenge", "funding_usd",
-                      "zona_ratio", "direccion_senal", "inverted")
+                      "zona_ratio", "direccion_senal", "filtro_final", "inverted")
     _SIGNAL_FIELDS = ("time", "symbol", "direction", "candle", "open", "close", "body_pct",
                       "candle_age_s", "action")
     WEB_CLOSED_ROWS = 100
@@ -6645,7 +6750,7 @@ TRADE_CSV_COLS = [
     "time_to_mae_s", "high_price", "low_price", "sl_price", "ratio_target", "ratio_trigger", "ratio_entry", "ratio_change_pct",
     "revenge", "rev_parent", "rev_tp_usd", "rev_sl_usd", "signal_price", "entry_src", "trigger_price", "close_src",
     "funding_rate", "funding_ts", "funding_usd",
-    "zona_ratio", "direccion_senal", "tp_pct_aplicado", "sl_pct_aplicado",
+    "zona_ratio", "direccion_senal", "tp_pct_aplicado", "sl_pct_aplicado", "filtro_final",
     # Señal que abrió la operación (todas con precios de futuros): ratio antes/en la entrada y su cambio
     # (ratio) o el cuerpo de vela / funding (otros bots), 24 h de la decisión, precio 5 m/1 h/4 h y RSI 1m.
     "senal_ratio_previo", "senal_ratio", "senal_cambio_pct", "senal_pct_24h", "senal_pct_5m", "senal_pct_1h",
